@@ -1,0 +1,49 @@
+name: Build song catalog
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Songs/**'
+      - 'tools/catalog.py'
+      - '.github/workflows/catalog.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: song-catalog-main
+  cancel-in-progress: false
+
+jobs:
+  catalog:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: Validate songs and publish catalog.json
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            python3 tools/catalog.py
+            git add -- catalog.json
+            if git diff --cached --quiet -- catalog.json; then
+              echo "Catalog is current."
+              exit 0
+            fi
+            git commit -m "Refresh jukebox catalog" -- catalog.json
+            if git push origin HEAD:refs/heads/main; then
+              exit 0
+            fi
+            # A new upload may have landed during the build. Recompute from it.
+            git fetch --depth=1 origin refs/heads/main
+            git switch --detach FETCH_HEAD
+          done
+          echo "::error::Could not update main. Check write access and branch rules."
+          exit 1
