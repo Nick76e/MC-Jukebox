@@ -62,13 +62,13 @@ CC:Tweaked reports when the speaker accepts more audio. It does not expose the e
 ## Add your music with Studio
 
 1. Open [docs/index.html](docs/index.html) on GitHub, use **Download raw file** and double-click the saved HTML file. Everything runs in your browser. No build, web server or account is needed for conversion.
-2. Drop in one or more WAV or MP4 files. Studio uses your browser's audio decoder. An MP4 needs a supported audio track. If it fails, try a PCM WAV. Allow enough memory for the largest decoded track.
+2. Drop in MP3, WAV, or MP4 files, individually or in a mixed batch. Studio uses your browser's audio decoder. An MP4 needs a supported audio track. If it fails, try a PCM WAV. Allow enough memory for the largest decoded track.
 3. Edit the title and author of each song. A filename like `Artist - Title.wav` fills both fields automatically.
 4. Pick a quality setting and an optional size target. Studio selects the highest allowed rate that fits each song and tells you when a target is too small. Peak normalization is optional. Use the preview button to hear the converted audio.
 5. Click **Export ZIP** and extract it. In the [repository root](https://github.com/Nick76e/MC-Jukebox), choose **Add file → Upload files**. Drag the extracted `Songs` folder into the upload area and commit to `main`. Check that paths start with `Songs/<song-id>/` and contain only one `Songs` level. For large batches, use a Git checkout.
 6. Watch [Build song catalog](https://github.com/Nick76e/MC-Jukebox/actions/workflows/catalog.yml). Once the action publishes the list, running players pick it up on their next successful refresh. The player checks every five seconds and keeps its last valid list through temporary errors. GitHub processing and caching may add a delay.
 
-**This repository is public.** Only commit tracks you have permission to share publicly. Original WAV and MP4 files stay on your machine. Studio never uploads files for you.
+**This repository is public.** Only commit tracks you have permission to share publicly. Original MP3, WAV, and MP4 files stay on your machine. Studio never uploads files for you.
 
 | Studio quality | Encoded audio per minute | Three-minute song |
 | --- | ---: | ---: |
@@ -88,7 +88,7 @@ Each track has its own folder under `Songs/`. Studio creates a stable folder nam
 - The GitHub Action validates folders, skips incomplete tracks with warnings and regenerates `catalog.json`. The catalog includes a revision for each song so replacing the audio invalidates cached data. Manual rebuilds are available from the workflow page. The workflow needs permission to commit the catalog on `main`.
 - The display supports the CC character set. Characters the terminal cannot render may appear as question marks. The metadata retains the original text.
 
-To rebuild or test from the repository root, run the following commands. The catalog needs only Python 3. The Lua tests run with Lua 5.3 or `texlua`. The browser test additionally needs Python Playwright, Chromium with AAC support and FFmpeg with DFPWM support. Set `STUDIO_BROWSER` to a Chromium executable if needed.
+To rebuild or test from the repository root, run the following commands. The catalog needs only Python 3. The Lua tests run with Lua 5.3 or `texlua`. The browser test additionally needs Python Playwright, Chromium with AAC support and FFmpeg with DFPWM and MP3 encoding support. Set `STUDIO_BROWSER` to a Chromium executable if needed.
 
 ```sh
 python3 tools/catalog.py
