@@ -75,6 +75,7 @@ select{appearance:none;padding-right:30px}
 #limit input{width:110px;margin:0 0 0 auto}
 .toggle{cursor:pointer;user-select:none}
 .toggle .help{display:block;margin-top:3px}
+#threadStatus{margin-top:7px}
 .switch span{display:block;width:36px;height:21px;border-radius:100px;background:#4a4d50;padding:3px}
 .switch span:after{content:"";display:block;width:15px;height:15px;border-radius:50%;background:#fff;transition:transform .15s}
 .switch input:checked+span{background:var(--lime)}
@@ -256,6 +257,16 @@ dialog b{color:var(--text)}
           <span>Normalize volume<span class="help">Set each track’s peak to −1 dB.</span></span>
           <span class="switch"><input type="checkbox" id="normalize" role="switch" checked><span></span></span>
         </label>
+        <div class="group">
+          <label class="label" for="threads">Conversion threads</label>
+          <div class="select">
+            <select id="threads" aria-describedby="threadStatus">
+              <option value="auto">Auto</option>
+            </select>
+            <svg><use href="#i-down"/></svg>
+          </div>
+          <p class="help" id="threadStatus" role="status"></p>
+        </div>
       </div>
       <div class="output">
         <div class="summary">Total audio size<strong id="size">0 KB</strong></div>
@@ -275,6 +286,7 @@ dialog b{color:var(--text)}
   <ol>
     <li><b>Add MP3, WAV, or MP4 files.</b> You can mix formats in a single batch. The browser must support the audio codec and have room to decode the longest track. If a file fails, try a PCM WAV. Files named “Artist - Title” fill in both fields.</li>
     <li><b>Choose your settings.</b> Higher sample rates preserve more detail. A size limit lowers the rate only where needed. Limits apply to audio before metadata and ZIP overhead. If even 12 kHz is too large, raise the limit.</li>
+    <li><b>Convert in parallel.</b> Auto uses up to eight threads based on your device and file sizes. Each thread handles one song at a time. Choose fewer threads to reduce memory use. Changing this limit leaves completed tracks intact.</li>
     <li><b>Edit and listen.</b> Set each title and author. Use the play button to preview the encoded audio.</li>
     <li><b>Export ZIP.</b> Extract the archive, then upload the included <code>Songs</code> folder to the <a href="https://github.com/Nick76e/MC-Jukebox" target="_blank" rel="noopener">repository root</a> on <code>main</code>. The catalog rebuilds automatically. Upload only music you have permission to share publicly.</li>
   </ol>
@@ -320,7 +332,7 @@ function predictor() {
   };
 }
 
-async function encode(pcm, normalize, onProgress) {
+async function encode(pcm, normalize, onProgress, cooperative = false) {
   const data = new Uint8Array(Math.ceil(pcm.length / 8));
   if (Math.ceil(data.length / PART_BYTES) > 9999) throw Error("Track is too long. Split it before importing.");
   const wave = new Float32Array(136);
@@ -333,16 +345,21 @@ async function encode(pcm, normalize, onProgress) {
   for (let i = 0; i < pcm.length; i++) {
     const sample = Math.max(-128, Math.min(127, Math.round(pcm[i] * gain * 128)));
     const bit = sample > value || sample === 127;
-    if (bit) data[i >> 3] |= 1 << (i & 7);
+    if (bit) data[i >>> 3] |= 1 << (i & 7);
     value = predict(bit);
     const bar = Math.floor(i * wave.length / pcm.length);
     wave[bar] = Math.max(wave[bar], Math.abs(sample) / 128);
     if ((i & 524287) === 524287) {
-      await pauseTask();
+      if (cooperative) await pauseTask();
       if (!onProgress(Math.floor(i * 100 / pcm.length))) return;
     }
   }
-  return { data, wave };
+  // Calculate the ZIP checksums while this worker still owns the audio.
+  const checksums = [];
+  for (let i = 0; i < data.length; i += PART_BYTES) {
+    checksums.push(crc32(data.subarray(i, i + PART_BYTES)));
+  }
+  return { data, wave, checksums };
 }
 
 // Recreate CC's filtered audio for preview, omitting the final byte's unused bits.
@@ -350,7 +367,7 @@ function decodePreview(track, output) {
   const predict = predictor();
   let lastBit = false, last = 0, filtered = 0;
   for (let i = 0; i < track.samples; i++) {
-    const bit = !!(track.data[i >> 3] & (1 << (i & 7)));
+    const bit = !!(track.data[i >>> 3] & (1 << (i & 7)));
     const value = predict(bit);
     const smooth = bit === lastBit ? value : (value + last + 1) >> 1;
     filtered += ((smooth - filtered) * 140 + 128) >> 8;
@@ -360,7 +377,7 @@ function decodePreview(track, output) {
   }
 }
 
-async function convert(track, settings, isCurrent) {
+async function readMono(track, settings, isCurrent) {
   if (!/\.(mp3|wav|mp4)$/i.test(track.file.name)) throw Error("Choose an MP3, WAV, or MP4 file.");
   if (!settings.valid) throw Error("Enter a valid size limit.");
   track.status.textContent = "Reading audio…";
@@ -377,21 +394,35 @@ async function convert(track, settings, isCurrent) {
   const rate = RATES.find(r => r <= settings.rate && Math.ceil(lengthAt(r) / 8) <= settings.cap);
   if (!rate) throw Error("Needs at least " + Math.ceil(lengthAt(12000) / 8000) + " KB. Raise the size limit.");
   const samples = lengthAt(rate);
-  // Web Audio performs the mono downmix and resampling. Only one file is decoded
-  // at a time, and the queue retains just the encoded bytes and waveform peaks.
-  const render = new OfflineAudioContext(1, samples, rate);
-  const input = render.createBufferSource();
-  input.buffer = audio;
-  input.connect(render.destination);
-  input.start();
-  const mono = await render.startRendering();
-  if (!isCurrent()) return;
-  const encoded = await encode(mono.getChannelData(0), settings.normalize, pct => {
+  // Use the browser's native audio threads for decoding and resampling.
+  if (audio.numberOfChannels !== 1 || audio.sampleRate !== rate) {
+    const render = new OfflineAudioContext(1, samples, rate);
+    const input = render.createBufferSource();
+    input.buffer = audio;
+    input.connect(render.destination);
+    input.start();
+    audio = await render.startRendering();
+    if (!isCurrent()) return;
+  }
+  // AudioBuffer memory is browser-owned. Transfer only a standalone buffer.
+  const pcm = new Float32Array(samples);
+  audio.copyFromChannel(pcm, 0);
+  return { pcm, rate };
+}
+
+async function convert(track, settings, job, isCurrent) {
+  const mono = await readMono(track, settings, isCurrent);
+  if (!mono || !isCurrent()) return;
+  const {pcm, rate} = mono;
+  const samples = pcm.length;
+  const progress = pct => {
     if (!isCurrent()) return false;
     track.status.textContent = "Encoding " + pct + "%";
     return true;
-  });
-  if (!isCurrent()) return;
+  };
+  progress(0);
+  const encoded = await encodeTrack(job, pcm, settings.normalize, progress);
+  if (!encoded || !isCurrent()) return;
   Object.assign(track, encoded, { samples, rate });
   track.status.textContent = formatTime(samples / rate) + " · " + rate / 1000 + " kHz · " + formatSize(track.data.length);
   track.play.disabled = false;
@@ -416,14 +447,14 @@ class Archive {
   offset = 0;
   size = 0;
   utf8 = new TextEncoder();
-  add(path, contents) {
+  add(path, contents, checksum) {
     const bytes = typeof contents === "string" ? this.utf8.encode(contents) : contents;
     const name = this.utf8.encode(path);
     const common = new DataView(new ArrayBuffer(26));
     common.setUint16(0, 20, true);
     common.setUint16(2, 0x800, true);
     common.setUint16(8, 33, true); // January 1, 1980
-    common.setUint32(10, crc32(bytes), true);
+    common.setUint32(10, checksum ?? crc32(bytes), true);
     common.setUint32(14, bytes.length, true);
     common.setUint32(18, bytes.length, true);
     common.setUint16(22, name.length, true);
@@ -479,7 +510,8 @@ function exportSongs() {
     archive.add(folder + "metadata.json", JSON.stringify(metadata, null, 2) + "\n");
     for (let i = 0; i < parts; i++) {
       const file = String(i + 1).padStart(4, "0") + ".dfpwm";
-      archive.add(folder + file, track.data.subarray(i * PART_BYTES, (i + 1) * PART_BYTES));
+      archive.add(folder + file, track.data.subarray(i * PART_BYTES, (i + 1) * PART_BYTES),
+        track.checksums[i]);
     }
   }
   const link = document.createElement("a");
@@ -588,44 +620,152 @@ function refresh() {
   else notify("");
 }
 
-let processing = false;
-async function processQueue() {
-  if (processing) return;
-  processing = true;
+// One job owns a whole track, including its predictor across file boundaries.
+// The embedded source keeps workers usable from a single offline HTML file.
+async function workerMessage({data: {pcm, normalize}}) {
   try {
-    while (true) {
-      const track = [...tracks].find(t => !t.data && !t.failed);
-      if (!track) break;
-      const revision = track.revision;
-      const isCurrent = () => tracks.has(track) && revision === track.revision;
-      try {
-        await convert(track, options(), isCurrent);
-      } catch (error) {
-        if (isCurrent()) {
-          track.failed = true;
-          track.node.classList.add("invalid");
-          track.status.textContent = error.message;
-        }
+    const result = await encode(pcm, normalize, progress => {
+      self.postMessage({progress});
+      return true;
+    });
+    self.postMessage(result, [result.data.buffer, result.wave.buffer]);
+  } catch (error) {
+    self.postMessage({error: error.message || "Audio encoding failed."});
+  }
+}
+
+const jobs = new Set();
+const idleWorkers = [];
+const threadSelect = $("#threads");
+const memoryGB = navigator.deviceMemory || 4;
+const autoThreads = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 4) - 1, memoryGB));
+threadSelect.options[0].text = "Auto (up to " + autoThreads + ")";
+for (let n = 1; n <= 8; n++) threadSelect.add(new Option(n + (n === 1 ? " thread" : " threads"), n));
+let workerURL;
+let workersEnabled = typeof Worker === "function";
+
+function takeWorker() {
+  if (idleWorkers.length) return idleWorkers.pop();
+  if (!workerURL) {
+    const source = [
+      '"use strict";',
+      "const PART_BYTES = " + PART_BYTES + ";",
+      "const crcTable = new Uint32Array([" + crcTable.join(",") + "]);",
+      crc32.toString(), predictor.toString(), encode.toString(),
+      "self.onmessage = " + workerMessage.toString() + ";"
+    ].join("\n");
+    workerURL = URL.createObjectURL(new Blob([source], {type:"text/javascript"}));
+  }
+  return new Worker(workerURL, {name:"MC-Jukebox encoder"});
+}
+
+function releasePool() {
+  for (const worker of idleWorkers) worker.terminate();
+  idleWorkers.length = 0;
+  if (workerURL) URL.revokeObjectURL(workerURL);
+  workerURL = null;
+}
+
+function encodeTrack(job, pcm, normalize, progress) {
+  if (job.local) return encode(pcm, normalize, progress, true);
+  if (!workersEnabled) return null; // retry in the serial queue
+  return new Promise((resolve, reject) => {
+    let worker;
+    function finish(result, error) {
+      if (worker) {
+        worker.onmessage = worker.onerror = worker.onmessageerror = null;
+        if (result && workersEnabled) idleWorkers.push(worker);
+        else worker.terminate();
       }
-      refresh();
+      job.cancel = null;
+      if (error) reject(new Error(error));
+      else resolve(result);
+    }
+    function unavailable(event) {
+      event?.preventDefault();
+      // A blocked worker may already own the transferred PCM. Re-read that
+      // file through the single-thread queue and keep completed tracks.
+      workersEnabled = false;
+      releasePool();
+      finish(null);
+    }
+    try {
+      worker = takeWorker();
+      job.cancel = () => finish(null);
+      worker.onerror = worker.onmessageerror = unavailable;
+      worker.onmessage = ({data}) => {
+        if (data.progress !== undefined) progress(data.progress);
+        else if (data.error) finish(null, data.error);
+        else finish(data);
+      };
+      worker.postMessage({pcm, normalize}, [pcm.buffer]);
+    } catch {
+      unavailable();
+    }
+  });
+}
+
+// Browser decoding cannot be aborted, so a cancelled decode still holds its
+// slot until it settles. This bounds memory even during rapid settings edits.
+async function runJob(track, cost) {
+  const job = {cost, local:!workersEnabled};
+  const revision = track.revision;
+  const isCurrent = () => tracks.has(track) && track.revision === revision;
+  jobs.add(job);
+  track.job = job;
+  try {
+    await convert(track, options(), job, isCurrent);
+  } catch (error) {
+    if (isCurrent()) {
+      track.failed = true;
+      track.node.classList.add("invalid");
+      track.status.textContent = error.message;
     }
   } finally {
-    processing = false;
+    jobs.delete(job);
+    track.job = null;
+    processQueue();
   }
+}
+
+function processQueue() {
+  const auto = threadSelect.value === "auto";
+  const limit = !workersEnabled ? 1 : auto ? autoThreads : Number(threadSelect.value);
+  // Estimate headroom for decoded channels, rendered mono and the source.
+  // A single large file must always be allowed to run by itself.
+  const budget = memoryGB * 160 * 1024 * 1024;
+  let used = 0;
+  for (const job of jobs) used += job.cost;
+  for (const track of tracks) {
+    if (jobs.size >= limit) break;
+    if (track.job || track.data || track.failed) continue;
+    const factor = /\.wav$/i.test(track.file.name) ? 5 : 32;
+    const cost = Math.max(64 * 1024 * 1024, track.file.size * factor);
+    if (auto && jobs.size && used + cost > budget) break;
+    used += cost;
+    runJob(track, cost);
+  }
+  if (!jobs.size) releasePool();
+  threadSelect.disabled = !workersEnabled;
+  $("#threadStatus").textContent = !workersEnabled
+    ? "Workers unavailable. Converting one track at a time."
+    : jobs.size ? jobs.size + (jobs.size === 1 ? " track in progress" : " tracks in progress")
+    : "Choose fewer threads to use less memory.";
+  refresh();
 }
 
 function reencode() {
   stopPreview();
   for (const t of tracks) {
     t.revision++;
-    t.data = t.wave = null;
+    t.job?.cancel?.();
+    t.data = t.wave = t.checksums = null;
     t.failed = false;
     t.node.classList.remove("invalid");
     t.play.disabled = true;
     t.status.textContent = "Queued";
     drawWave(t, 0);
   }
-  refresh();
   processQueue();
 }
 
@@ -655,13 +795,13 @@ function addFiles(files) {
     field("del").onclick = () => {
       if (active?.track === t) stopPreview();
       tracks.delete(t);
+      t.job?.cancel?.();
       node.remove();
-      refresh();
+      processQueue();
     };
     tracks.add(t);
     $("#tracks").append(node);
   }
-  refresh();
   processQueue();
 }
 
@@ -674,6 +814,7 @@ $("#files").onchange = event => {
 };
 $("#clear").onclick = () => {
   stopPreview();
+  for (const t of tracks) t.job?.cancel?.();
   tracks.clear();
   $("#tracks").replaceChildren();
   refresh();
@@ -686,7 +827,10 @@ $("#export").onclick = () => {
     notify("Export failed. " + error.message, true);
   }
 };
-$(".controls").oninput = reencode;
+$(".controls").oninput = event => {
+  if (event.target === threadSelect) processQueue();
+  else reencode();
+};
 window.onresize = () => {
   for (const t of tracks) if (active?.track !== t) drawWave(t, 0);
 };
@@ -712,7 +856,7 @@ for (let x = 3; x < 510; x += 7) {
   bars += "M" + x + " " + (75 - y) + "v" + (2 * y);
 }
 $("#bars-path").setAttribute("d", bars);
-refresh();
+processQueue();
 </script>
 </body>
 </html>
