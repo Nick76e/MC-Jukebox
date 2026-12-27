@@ -1,4 +1,4 @@
--- MC-Jukebox v1.0.0
+-- MC-Jukebox v1.1.0
 -- Standalone player for CC:Tweaked. Press Q to quit or R to resync.
 local dfpwm = require("cc.audio.dfpwm")
 local ROOT = "https://raw.githubusercontent.com/Nick76e/MC-Jukebox/main/"
@@ -17,12 +17,61 @@ local songs, selected, top, view = {}, 1, 1, "list"
 local devices, screens = {}, {}
 local controller = term.current()
 local player = { mode = "idle" }
+local loopMode, shuffle = "Off", false
+local indexById, order, cursor = {}, {}, 0
 local volume, running = 1, true
 local connection, catalogURL, lastCatalog = "Loading", nil, nil
 local requests, loading, cache = {}, {}, {}
 local dirty, notice, noticeUntil = true, nil, 0
 local function notify(msg)
     notice, noticeUntil, dirty = msg, now() + 2.5, true
+end
+
+-- Keep a permutation of song IDs and a cursor so Prev and Next retrace the
+-- same path. Changing the selection in the library never moves this cursor.
+local function mixRemaining()
+    for i = #order, cursor + 2, -1 do
+        local j = math.random(cursor + 1, i)
+        order[i], order[j] = order[j], order[i]
+    end
+end
+local function newPass(first, avoid)
+    order, cursor = {}, 0
+    if not shuffle then return end
+    if first and indexById[first] then order[1], cursor = first, 1 end
+    for _, song in ipairs(songs) do
+        if song.id ~= first then order[#order + 1] = song.id end
+    end
+    mixRemaining()
+    if avoid and #order > 1 and order[1] == avoid then
+        local j = math.random(2, #order)
+        order[1], order[j] = order[j], order[1]
+    end
+end
+local function refreshPass()
+    if not shuffle then return end
+    -- Keep both history and upcoming tracks across five-second refreshes.
+    -- A deleted current track can finish. Its successor takes its old slot.
+    local kept, seen, played = {}, {}, 0
+    for i, id in ipairs(order) do
+        if indexById[id] then
+            kept[#kept + 1], seen[id] = id, true
+            if i <= cursor then played = played + 1 end
+        end
+    end
+    local current = player.song and player.song.id
+    if current and indexById[current] and not seen[current] then
+        played = played + 1
+        table.insert(kept, played, current)
+        seen[current] = true
+    end
+    order, cursor = kept, played
+    if #kept < #songs then
+        for _, song in ipairs(songs) do
+            if not seen[song.id] then order[#order + 1] = song.id end
+        end
+        mixRemaining()
+    end
 end
 
 -- Never wait for GitHub inside the input or speaker handlers.
@@ -75,7 +124,7 @@ local function applyCatalog(body)
             or not rates[s.sampleRate] or type(s.samples) ~= "number" or s.samples < 1
             or s.samples % 1 ~= 0 or s.parts ~= ceil(s.samples / (8 * PART))
             or s.parts > 9999 then return false end
-        ids[s.id] = true
+        ids[s.id] = i
         s.duration = s.samples / s.sampleRate
         s.title, s.author = displayText(s.title), displayText(s.author)
         if previous and s.id == previous.id then index = i end
@@ -83,6 +132,8 @@ local function applyCatalog(body)
     -- The currently playing track keeps its original metadata and decoder.
     top, dirty = clamp(top + index - selected, 1, index), true
     songs, lastCatalog, selected = data.songs, body, index
+    indexById = ids
+    refreshPass()
     return true
 end
 
@@ -177,25 +228,51 @@ local function response(url, handle, success)
     end
 end
 
-local function start(i, show)
+local function start(i, show, fromOrder)
     local song = songs[i]
     if not song then return end
+    if shuffle and not fromOrder then newPass(song.id) end
     selected = i
     reset(song, 0, "playing")
     if show then view = "now" end
 end
 local function step(delta, automatic)
-    local index
-    for i, song in ipairs(songs) do
-        if player.song and player.song.id == song.id then index = i break end
-    end
-    if automatic and (not index or index == #songs) then
-        reset(player.song, player.song.duration, "ended")
+    local current = player.song and player.song.id
+    local index = indexById[current]
+    local target
+    if automatic and loopMode == "One" and index then
+        -- Repeating a track does not consume the rest of the shuffle order.
+        reset(songs[index], 0, "playing")
+        return
+    elseif shuffle and #order > 0 then
+        local nextPos = cursor + delta
+        if delta < 0 and not index then nextPos = cursor end
+        if nextPos < 1 then nextPos = #order end
+        if nextPos > #order and (not automatic or loopMode == "All") then
+            if automatic then newPass(nil, current) end
+            nextPos = 1
+        end
+        if order[nextPos] then
+            cursor = nextPos
+            target = indexById[order[cursor]]
+        end
     elseif #songs > 0 then
-        start(index and ((index - 1 + delta) % #songs + 1) or selected, false)
+        if not automatic or loopMode == "All" or (index and index < #songs) then
+            target = index and ((index - 1 + delta) % #songs + 1) or selected
+        end
+    end
+    if target then
+        start(target, false, true)
+    elseif automatic then
+        reset(player.song, player.song.duration, "ended")
     end
 end
 local function toggle()
+    if shuffle and (not player.song or player.mode == "ended") and #songs > 0 then
+        if player.song then newPass(nil, player.song.id) end
+        cursor = 1
+        return start(indexById[order[1]], true, true)
+    end
     if not player.song then return start(selected, true) end
     reset(player.song, position(), player.mode == "playing" and "paused" or "playing")
 end
@@ -427,6 +504,19 @@ local function layout(s)
         box(1, y, w, text, fg, bg, action, arg)
     end
     local function transport(y)
+        -- The same two touch targets sit above playback on every display.
+        local left = floor((w - 1) / 2)
+        if w >= 15 then left = min(left, w - 9) end -- room for "Shuf Off"
+        local right = w - left - 1
+        local hints = not s.name and w >= 36
+        local loopText = (left >= 8 and "Loop " or left >= 6 and "Lp " or "L ") .. loopMode
+        local mixText = (right >= 11 and "Shuffle " or right >= 8 and "Shuf " or
+            right >= 7 and "Mix " or "H ") .. (shuffle and "On" or "Off")
+        if hints then loopText, mixText = "[L] " .. loopText, "[H] " .. mixText end
+        box(1, y - 1, left, loopText, loopMode == "Off" and white or black,
+            loopMode == "Off" and slate or lime, "loop")
+        box(w - right + 1, y - 1, right, mixText, shuffle and black or white,
+            shuffle and lime or gray, "shuffle")
         local size = floor(w / 5)
         local pause = playing and (w >= 28 and "Pause" or "II") or
             (player.mode == "error" and w >= 28 and "Retry" or (w >= 28 and "Play" or ">"))
@@ -460,8 +550,8 @@ local function layout(s)
             line(2, #songs .. "  /  " .. info, dim, black)
         end
         local first = wide and 4 or 3
-        local capacity = h - first - 2
-        local base = min(top, max(1, #songs - capacity + 1))
+        local capacity = h - first - 3
+        local base = min(top, selected, max(1, #songs - capacity + 1))
         base = max(base, selected - capacity + 1)
         s.capacity, s.base = capacity, base
         if #songs == 0 then
@@ -498,9 +588,9 @@ local function layout(s)
         if song then
             local text = label() .. "  " .. song.title
             if wide then text = clock(position()) .. "   " .. text end
-            line(h - 1, text, lime, slate, "now")
+            line(h - 3, text, lime, slate, "now")
         else
-            line(h - 1, wide and "Select a track to play" or "Pick a track", dim, slate)
+            line(h - 3, wide and "Select a track to play" or "Pick a track", dim, slate)
         end
         transport(h)
     else
@@ -542,8 +632,8 @@ local function layout(s)
         box(btn + 1, h - 2, w - 2*btn - syncW, wide and "Vol "..vol or vol, white, slate)
         box(w - btn - syncW + 1, h - 2, btn, "+", white, gray, "volume", 1)
         box(w - syncW + 1, h - 2, syncW, "Sync", lime, green, "sync")
-        if not s.name and w >= 42 then
-            line(h - 1, "Backspace: list   R: sync   Q: quit", dim, black)
+        if not s.name and w >= 42 and titleY > 3 then
+            line(3, "Backspace: list   R: sync   Q: quit", dim, black)
         end
         transport(h)
     end
@@ -562,6 +652,11 @@ local function action(s, what, arg, x)
     local song = player.song
     if what == "song" then start(arg, true)
     elseif what == "toggle" then toggle()
+    elseif what == "loop" then
+        loopMode = ({Off = "One", One = "All", All = "Off"})[loopMode]
+    elseif what == "shuffle" then
+        shuffle = not shuffle
+        newPass(song and song.id)
     elseif what == "stop" and song then reset(song, 0, "stopped")
     elseif what == "next" then step(1)
     elseif what == "prev" then step(-1)
@@ -598,6 +693,8 @@ local function keyboard(k)
         if view == "list" then start(selected, true) else toggle() end
     elseif k == keys.backspace then action(s, "list")
     elseif k == keys.n then action(s, "now")
+    elseif k == keys.l then action(s, "loop")
+    elseif k == keys.h then action(s, "shuffle")
     elseif k == keys.r then action(s, "sync")
     elseif k == keys.s then action(s, "stop")
     elseif k == keys.left then step(-1)
@@ -658,7 +755,7 @@ local function main()
             local count = screens.term.capacity or 1
             top = clamp((screens.term.base or 1) + a, 1, max(1, #songs - count + 1))
             selected, dirty = clamp(selected, top, top + count - 1), true
-        elseif e == "key" then keyboard(a)
+        elseif e == "key" and not (b and (a == keys.l or a == keys.h)) then keyboard(a)
         elseif e == "peripheral" or e == "peripheral_detach" then scan()
         elseif e == "term_resize" then resize(screens.term)
         elseif e == "monitor_resize" and screens[a] then pcall(resize, screens[a]) end

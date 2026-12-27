@@ -32,13 +32,24 @@ Each display adapts to its own dimensions, including 1×1 through 8×6 monitor w
 | Reopen the current track | Now playing or the current track strip | N |
 | Pause or resume | Pause / Play | Space |
 | Previous or next track | Prev / Next | Left / Right |
+| Cycle Off → One → All → Off | Loop | L |
+| Turn shuffle on or off | Shuffle | H |
 | Seek | Tap the progress bar | |
 | Adjust all speakers together | − / + | − / = |
 | Resync all speakers | Sync on the track screen | R |
 | Stop | Stop or X | S |
 | Quit and restore the displays | | Q |
 
-Playback continues in title order and stops after the last track. Manual previous and next wrap around. Each speaker receives the same mono stream. Volume starts at 100% and adjusts in 10% steps from 10% to 300%.
+Each speaker receives the same mono stream. Volume starts at 100% and adjusts in 10% steps from 10% to 300%.
+
+### Loop and shuffle
+
+Use the row above the playback buttons in **Library** or **Now Playing**. A 1×1 monitor shows **Lp** and **Shuf**. Changes appear on every display immediately and leave the current song playing. Both settings start off when you launch the program.
+
+- **Loop Off** plays through the library once, then stops. The default order is by title.
+- **Loop One** repeats the current song, even with Shuffle on. Prev and Next still let you skip.
+- **Loop All** starts over at the end. With Shuffle on, every pass gets a new order that avoids repeating the previous song at the boundary when there are at least two tracks.
+- **Shuffle** plays each song once per pass. Turn it on during playback to keep the current song first. From idle, Play picks a random song. Selecting a row starts a new pass with that song. Prev and Next follow the shuffled order and wrap around within it. Refreshing the catalog preserves played tracks and mixes new songs into the remaining queue.
 
 ### Automatic speaker sync
 

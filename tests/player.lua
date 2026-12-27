@@ -327,4 +327,162 @@ together()
 send("key", keys.q)
 assert(coroutine.status(app) == "dead" and not a.buffer and not b.buffer)
 assert(small.getTextScale() == 1 and large.getTextScale() == 1, "monitor scales not restored")
+
+-- Start a fresh player with four 100 ms tracks to exercise complete passes.
+ms, timers, urls = 0, {}, {}
+local titles = {"Amber", "Blue", "Cherry", "Dawn"}
+local draws = 0
+env.math = setmetatable({random = function(...)
+    draws = draws + 1
+    return math.random(...)
+end}, {__index = math})
+env.textutils.unserializeJSON = function(body)
+    local tracks = {}
+    for i, title in ipairs(titles) do
+        tracks[i] = {id = title:lower(), title = title, author = "Alex", revision = body,
+            sampleRate = 48000, samples = 4800, parts = 1}
+    end
+    return {version = 1, songs = tracks}
+end
+local function modes(loop, shuffle)
+    for _, s in ipairs({host, large}) do
+        assert(s.has("Loop " .. loop) and s.has("Shuffle " .. shuffle),
+            "mode state not mirrored:\n" .. table.concat(s.rows, "\n"))
+    end
+    assert(small.rows[9]:match(loop .. ".-" .. shuffle), "wrong compact mode row: " .. small.rows[9])
+end
+local function currentTrack()
+    advance(150)
+    if urls.audio then reply("audio", ("x"):rep(600)) end
+    assert(a.buffer and a.buffer == b.buffer and a.at == b.at and #a.buffer == 4800,
+        "expected one synchronized short track")
+    for _, title in ipairs(titles) do
+        if host.has(title) and small.has(title) and large.has(title) then return title end
+    end
+    error("missing track on a display")
+end
+local function finishTrack()
+    empty("left")
+    empty("speaker_2")
+    advance(500)
+end
+
+app = coroutine.create(assert(loadfile("jukebox.lua", "t", env)))
+send()
+reply("list", "3333333333333333")
+modes("Off", "Off")
+send("monitor_touch", "top", 2, 9)
+modes("One", "Off")
+send("mouse_click", 1, 42, 18)
+modes("One", "On")
+send("monitor_touch", "top", 14, 9)
+send("monitor_touch", "top", 2, 9)
+modes("All", "Off")
+send("mouse_click", 1, 5, 7)
+assert(currentTrack() == "Dawn")
+finishTrack()
+assert(currentTrack() == "Amber", "Loop All did not wrap the library")
+local block, stopsA, stopsB = a.buffer, a.stops, b.stops
+send("monitor_touch", "top", 14, 9)
+send("mouse_click", 1, 5, 18)
+modes("Off", "On")
+send("key", keys.backspace)
+send("key", keys.l)
+modes("One", "On")
+send("key", keys.n)
+modes("One", "On")
+assert(a.buffer == block and b.buffer == block and a.stops == stopsA and b.stops == stopsB,
+    "changing modes interrupted playback")
+finishTrack()
+assert(currentTrack() == "Amber", "Loop One must override automatic shuffle")
+send("key", keys.right)
+local second = currentTrack()
+assert(second ~= "Amber", "Loop One blocked a manual skip")
+send("key", keys.left)
+assert(currentTrack() == "Amber", "Prev ignored shuffle history")
+send("key", keys.right)
+assert(currentTrack() == second, "Next discarded shuffle history")
+send("key", keys.l)
+send("key", keys.l)
+modes("Off", "On")
+local seen = {Amber = true, [second] = true}
+for i = 3, #titles do
+    finishTrack()
+    local title = currentTrack()
+    assert(not seen[title], "shuffle repeated " .. title)
+    seen[title] = true
+end
+finishTrack()
+assert(draws > 0, "shuffle never randomized the order")
+assert(host.has("Finished") and not a.buffer and not b.buffer and not urls.audio,
+    "shuffle failed to stop after one pass")
+
+send("key", keys.backspace)
+send("key", keys.l)
+send("key", keys.l)
+send("mouse_click", 1, 5, 7)
+assert(currentTrack() == "Dawn", "shuffle ignored a manual choice")
+modes("All", "On")
+local last
+for pass = 1, 2 do
+    seen = {}
+    for i = 1, #titles do
+        local title = currentTrack()
+        assert(title ~= last and not seen[title], "repeat in or between shuffled passes")
+        last, seen[title] = title, true
+        finishTrack()
+    end
+end
+send("key", keys.h)
+modes("All", "Off")
+send("key", keys.q)
+
+-- A refresh must not restart the shuffle pass or replay its earlier songs.
+-- Remove the current song and add another one while the speakers are active.
+ms, timers, urls = 0, {}, {}
+app = coroutine.create(assert(loadfile("jukebox.lua", "t", env)))
+send()
+send("key", keys.h)
+reply("list", "4444444444444444")
+advance(4000) -- begin playback just before the next catalog poll
+send("key", keys.space)
+local first = currentTrack()
+finishTrack()
+local removed = currentTrack()
+assert(first ~= removed)
+block = a.buffer
+advance(5000 - ms)
+for i, name in ipairs(titles) do
+    if name == removed then table.remove(titles, i) break end
+end
+table.insert(titles, 1, "Added")
+reply("list", "5555555555555555")
+assert(a.buffer == block and b.buffer == block, "catalog edit interrupted playback")
+seen = {[first] = true}
+for i = 2, #titles do
+    finishTrack()
+    local name = currentTrack()
+    assert(not seen[name] and name ~= removed, "stale entry after refresh")
+    seen[name] = true
+end
+assert(seen.Added, "new song never entered shuffle order")
+finishTrack()
+assert(host.has("Finished"))
+
+-- The bundled one-song library should loop even when shuffle is enabled.
+titles = {"Solo"}
+advance(10000 - ms)
+reply("list", "6666666666666666")
+send("key", keys.l)
+send("key", keys.l)
+send("key", keys.space)
+assert(currentTrack() == "Solo")
+finishTrack()
+assert(currentTrack() == "Solo")
+send("key", keys.l)
+send("key", keys.l, true) -- ignore keyboard auto-repeat
+modes("Off", "On")
+finishTrack()
+assert(host.has("Finished"))
+send("key", keys.q)
 print("Player tests passed.")
